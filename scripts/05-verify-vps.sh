@@ -515,6 +515,13 @@ else:
     else:
         print(f"FAIL|Hysteria2:443 TLS/version check failed (version={ver}, security={ss.get('security')}, alpn={alpn}, minVersion={min_ver})")
 
+    hy2_clients = hy2_ib.get("settings", {}).get("clients", [])
+    hy2_auths = [c.get("auth", "") for c in hy2_clients if isinstance(c, dict) and c.get("auth")]
+    if hy2_auths:
+        print(f"PASS|Hysteria2 UDP:443 active clients OK (clients={len(hy2_auths)})")
+    else:
+        print("FAIL|Hysteria2:443 has 0 active clients in config.json (3x-ui clients/client_inbounds sync missing!)")
+
     cert_kind = "unknown"
     if cert_file and key_file and os.path.isfile(cert_file) and os.path.isfile(key_file):
         try:

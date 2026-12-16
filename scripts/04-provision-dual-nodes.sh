@@ -1241,6 +1241,7 @@ def build_vless_payload(existing_row):
     extra_clients = [c for c in old_clients[1:] if isinstance(c, dict)]
 
     client_uuid = old_c.get("id") or str(uuid.uuid4())
+    client_auth = old_c.get("auth") or old_c.get("password") or rand_str(16)
     email = old_c.get("email") or f"{remark_prefix}-reality-{rand_str(6, LOWER_ALNUM)}"
     sub_id = old_c.get("subId") or rand_str(16, LOWER_ALNUM)
     created_at = old_c.get("created_at") or now_ms
@@ -1271,6 +1272,8 @@ def build_vless_payload(existing_row):
         "clients": [
             {
                 "id": client_uuid,
+                "auth": client_auth,
+                "password": client_auth,
                 "flow": "xtls-rprx-vision",
                 "email": email,
                 "limitIp": 0,
@@ -1604,6 +1607,121 @@ def upsert_client_traffic(conn, inbound_id, email):
     )
 
 
+def upsert_v3_client_records(conn, inbound_id, client_dict, flow_override=""):
+    """Sync client into 3x-ui v3.x normalized `clients` + `client_inbounds` tables.
+    3x-ui v3.12.0+ builds bin/config.json from `clients` JOIN `client_inbounds`
+    (not solely from `inbounds.settings.clients`)."""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "clients" not in tables:
+        return
+
+    email = client_dict["email"]
+    cols_info = conn.execute("PRAGMA table_info(clients)").fetchall()
+    valid_cols = {c[1] for c in cols_info}
+
+    client_auth = client_dict.get("auth") or client_dict.get("password") or rand_str(16)
+    created_at = int(client_dict.get("created_at") or now_ms)
+
+    existing = conn.execute("SELECT id FROM clients WHERE email = ?", (email,)).fetchone()
+    if existing:
+        client_id = existing[0]
+        upd_vals = {
+            "snapshot_revision": secrets.token_hex(16),
+            "sub_id": client_dict.get("subId", ""),
+            "uuid": client_dict.get("id", ""),
+            "password": client_auth,
+            "auth": client_auth,
+            "flow": client_dict.get("flow", ""),
+            "security": client_dict.get("security", "auto"),
+            "enable": 1 if client_dict.get("enable", True) else 0,
+            "updated_at": now_ms,
+        }
+        filtered_upd = {k: v for k, v in upd_vals.items() if k in valid_cols}
+        if filtered_upd:
+            set_clause = ", ".join(f"`{k}` = ?" for k in filtered_upd.keys())
+            conn.execute(
+                f"UPDATE clients SET {set_clause} WHERE id = ?",
+                list(filtered_upd.values()) + [client_id],
+            )
+    else:
+        row_vals = {
+            "snapshot_revision": secrets.token_hex(16),
+            "email": email,
+            "sub_id": client_dict.get("subId", ""),
+            "uuid": client_dict.get("id", ""),
+            "password": client_auth,
+            "auth": client_auth,
+            "flow": client_dict.get("flow", ""),
+            "security": client_dict.get("security", "auto"),
+            "reverse": "",
+            "client_host_rule_ids": "[]",
+            "wg_devices": None,
+            "wg_device_limit": 0,
+            "wg_private_key": "",
+            "wg_public_key": "",
+            "wg_allowed_ips": "",
+            "wg_pre_shared_key": "",
+            "wg_keep_alive": 0,
+            "wg_keep_alive_range": "",
+            "wg_forwarded_ports": "",
+            "secret": "",
+            "ad_tag": "",
+            "limit_ip": int(client_dict.get("limitIp", 0)),
+            "limit_hwid": 0,
+            "total_gb": int(client_dict.get("totalGB", 0)),
+            "expiry_time": int(client_dict.get("expiryTime", 0)),
+            "enable": 1 if client_dict.get("enable", True) else 0,
+            "tg_id": int(client_dict.get("tgId", 0)),
+            "group_name": "",
+            "comment": client_dict.get("comment", ""),
+            "reset": int(client_dict.get("reset", 0)),
+            "reset_day": int(client_dict.get("resetDay", 0)),
+            "reset_weekday": int(client_dict.get("resetWeekday", 0)),
+            "reset_max": int(client_dict.get("resetMax", 0)),
+            "traffic_reset": client_dict.get("trafficReset", "never"),
+            "traffic_reset_day": int(client_dict.get("trafficResetDay", 1)),
+            "created_at": created_at,
+            "updated_at": now_ms,
+            "sync_orphaned_at": 0,
+            "sync_orphaned_by": 0,
+        }
+        filtered = {k: v for k, v in row_vals.items() if k in valid_cols}
+        col_list = ", ".join(f"`{k}`" for k in filtered.keys())
+        placeholders = ", ".join("?" for _ in filtered)
+        cur = conn.execute(
+            f"INSERT INTO clients ({col_list}) VALUES ({placeholders})",
+            list(filtered.values()),
+        )
+        client_id = cur.lastrowid
+
+    if "client_inbounds" in tables:
+        ci_cols = {c[1] for c in conn.execute("PRAGMA table_info(client_inbounds)").fetchall()}
+        ci_vals = {
+            "client_id": client_id,
+            "inbound_id": inbound_id,
+            "flow_override": flow_override,
+            "created_at": created_at,
+        }
+        ci_filtered = {k: v for k, v in ci_vals.items() if k in ci_cols}
+        existing_link = conn.execute(
+            "SELECT 1 FROM client_inbounds WHERE client_id = ? AND inbound_id = ?",
+            (client_id, inbound_id),
+        ).fetchone()
+        if existing_link:
+            if "flow_override" in ci_cols:
+                conn.execute(
+                    "UPDATE client_inbounds SET flow_override = ? WHERE client_id = ? AND inbound_id = ?",
+                    (flow_override, client_id, inbound_id),
+                )
+        else:
+            col_list = ", ".join(f"`{k}`" for k in ci_filtered.keys())
+            placeholders = ", ".join("?" for _ in ci_filtered)
+            conn.execute(
+                f"INSERT INTO client_inbounds ({col_list}) VALUES ({placeholders})",
+                list(ci_filtered.values()),
+            )
+
+
 def run_xray_config_test(xray_path, inbounds_list):
     test_cfg = {
         "log": {"loglevel": "warning"},
@@ -1834,11 +1952,13 @@ try:
             conn, existing_vless, user_id, 1, "vless", "in-443-tcp", v_meta["remark"], v_set, v_str, v_snf
         )
         upsert_client_traffic(conn, v_id, v_meta["email"])
+        upsert_v3_client_records(conn, v_id, v_set["clients"][0], flow_override="xtls-rprx-vision")
 
         h_id, h_action = upsert_inbound(
             conn, existing_hy2, user_id, 2, "hysteria", "in-443-udp", h_meta["remark"], h_set, h_str, h_snf
         )
         upsert_client_traffic(conn, h_id, h_meta["email"])
+        upsert_v3_client_records(conn, h_id, h_set["clients"][0], flow_override="")
 
     print(f"[ OK ] SQLite inbounds provisioned: in-443-tcp ({v_action}, id={v_id}), in-443-udp ({h_action}, id={h_id})")
 
@@ -1903,7 +2023,24 @@ PY
             systemctl restart x-ui || true
             exit 1
         fi
-        log_ok "x-ui restarted cleanly and live ${XUI_CONFIG_JSON} passed 'xray run -test'."
+
+        if ! python3 - "$XUI_CONFIG_JSON" <<'PY'
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+ibs = cfg.get("inbounds", [])
+v = next((i for i in ibs if i.get("protocol") == "vless" and int(i.get("port", 0)) == 443), None)
+h = next((i for i in ibs if i.get("protocol") == "hysteria" and int(i.get("port", 0)) == 443), None)
+v_ok = bool(v and any(c.get("flow") == "xtls-rprx-vision" for c in v.get("settings", {}).get("clients", []) if isinstance(c, dict)))
+h_ok = bool(h and any(c.get("auth") for c in h.get("settings", {}).get("clients", []) if isinstance(c, dict)))
+if not (v_ok and h_ok):
+    print(f"Live config.json client check failed: vless_ok={v_ok}, hy2_ok={h_ok}", file=sys.stderr)
+    sys.exit(1)
+PY
+        then
+            log_err "Post-restart ${XUI_CONFIG_JSON} is missing active VLESS/Hy2 clients! Check 3x-ui clients/client_inbounds sync."
+            exit 1
+        fi
+        log_ok "x-ui restarted cleanly and live ${XUI_CONFIG_JSON} passed 'xray run -test' with active VLESS + Hy2 clients."
     fi
 
     # Print formatted deliverables and optionally write chmod 600 summary file (live runs only)
