@@ -883,6 +883,7 @@ if listen_val in ("127.0.0.1", "::1", "localhost"):
 else:
     print(f"  Mode       : Listen {listen_val or '0.0.0.0'}:{panel['port']} ({panel['scheme'].upper()})")
     print(f"  Panel URL  : {panel['scheme']}://{uri_host}:{panel['port']}{panel['url_path']}")
+print("  Credentials: cat /etc/x-ui/install-result.env  (重置: /usr/local/x-ui/x-ui setting -username <U> -password <P>)")
 print()
 
 yaml_entries = []
@@ -2101,6 +2102,7 @@ if panel:
         uri_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
         lines.append(f"  Mode       : Listen {listen_val or '0.0.0.0'}:{p_port} ({p_scheme.upper()})")
         lines.append(f"  Panel URL  : {p_scheme}://{uri_host}:{p_port}{p_path}")
+    lines.append("  Credentials: cat /etc/x-ui/install-result.env  (重置: /usr/local/x-ui/x-ui setting -username <U> -password <P>)")
     lines.append("")
 
 lines.extend(

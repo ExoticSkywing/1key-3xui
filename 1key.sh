@@ -1468,6 +1468,7 @@ action_full_deploy() {
             printf '\n  需要进入 3x-ui 面板时，在本地电脑终端运行：\n'
             print_ssh_tunnel_hint
         fi
+        printf '  查看面板初始账号密码：cat /etc/x-ui/install-result.env\n'
         printf '\n  完整节点链接、SSH 隧道与 Clash 配置已保存至：%s (chmod 600)\n' "$SUMMARY_FILE"
         printf '  后续在 SSH 中随时输入 %b1key-3xui%b 即可重新打开本管理菜单。\n' "$C_BOLD" "$C_RESET"
     fi
