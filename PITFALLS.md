@@ -179,3 +179,40 @@
   1. **主路径极简化**：以服务端单入口 **`1key.sh`**（装后常驻 `/usr/local/bin/1key-3xui`）为核心，面板默认 **`127.0.0.1` + `ssh -L`** 隧道访问，彻底摆脱强制跨机反代；确需反代或公网直连时再在向导或 `1key-3xui` 菜单项 `6` 按需切换；
   2. **本地脚本全部降级为可选**：`local/00-ssh-onboard.ps1`、`local/build-subhub-links.py`、`local/verify-local-ab.py` 定位为可选本地辅助工具，绝不作为上线 VPS 的前置依赖；
   3. **`curl | bash` 交互输入铁律**：启动命令优先推荐进程替换 `bash <(curl -fsSL ...)`，且在 `1key.sh` 中所有 `read` 与调用交互式子脚本（如 `03-install-3xui-xray.sh` 内的 3x-ui 安装器）均显式判断可读 `/dev/tty` 并使用 `</dev/tty` 重定向，彻底杜绝管道吞输入。
+
+---
+
+## Pitfall 12：3x-ui v3.12.0+ 全新空库写 SQLite 漏同步 `clients` + `client_inbounds` 表导致 `clients: []`
+
+- **现象**：在全新安装的 3x-ui `v3.12.0` 空库上通过脚本往 `inbounds` 和 `client_traffics` 插入 VLESS+Reality 与 Hysteria2 入站后，`x-ui` 正常启动且 `xray run -test` 通过，但 `05-verify-vps.sh` 报错 `VLESS:443 missing reality security or xtls-rprx-vision flow (flows=[])`，实查 `/usr/local/x-ui/bin/config.json` 发现两条入站的 `clients` 数组均为 `[]`（0 个生效用户）。
+- **根因**：3x-ui `v3.12.0` 将客户端数据从旧版单表 `inbounds.settings.clients` JSON 规范化拆分到了独立关系表 **`clients`** 与关联表 **`client_inbounds`**（含 `flow_override`）。生成运行时 `bin/config.json` 时，3x-ui 以 `clients JOIN client_inbounds` 为准；此前在老机（面板手点建过节点）上因这两张表已有记录而未暴露。
+- **根治与预防**：
+  - `scripts/04-provision-dual-nodes.sh` 已内置 `upsert_v3_client_records()`，按 `PRAGMA table_info` 幂等同步写入 `clients` + `client_inbounds`（VLESS 写入 `flow_override="xtls-rprx-vision"`），并在 `systemctl restart x-ui` 后二次强校验 `bin/config.json` 中两条入站均存在活跃客户端；
+  - `scripts/05-verify-vps.sh` 同步对 VLESS 与 Hysteria2 双方均做活跃客户端数量断言。
+
+---
+
+## Pitfall 13：建站机（1Panel / OpenResty / Nginx）`TCP :443` 冲突与 1Panel 防火墙串显进程名
+
+- **现象**：在已跑 1Panel 建站/反代（`openresty` 占用 `TCP :443`）的 VPS 上部署双 443 节点时，Xray 因 `TCP :443` `address already in use` 启动失败，顺带导致 `UDP :443` 也未能监听；此外，1Panel 防火墙列表在放行 `udp 443` 后界面仍显示 `已使用 (openresty)` 易造成误判。
+- **根因**：
+  1. 同一端口下 `TCP :443` 不能同时由 `openresty` 和 `xray` 绑定；Xray 任一入站绑定失败会导致整个进程退出，连带拖挂原本空闲的 `UDP :443`；
+  2. 1Panel 防火墙 UI 按端口号查询占用进程，未严格隔离 TCP 与 UDP，因此把占用 `TCP :443` 的 `(openresty)` 显示在了 `udp 443` 旁。
+- **根治与预防**：
+  - `1key.sh` 已内置 `detect_port_conflict`，检测到 `TCP :443`（或 `UDP :443`）被非 `xray` 进程占用时，自动提醒并引导为 Reality 改用独立空闲端口（默认建议 `8443` / `2443`），**零影响现有网站**，而 `UDP :443` 可继续留给 Hy2（若未启用 HTTP/3）；
+  - `scripts/04-provision-dual-nodes.sh` 支持 `--reality-port` / `--hy2-port`；`scripts/05-verify-vps.sh` 自动识别实际配置端口并强制核验监听进程包含 `xray`（若被 `openresty` 占用直接报 `[FAIL]` 而非假绿）；
+  - 核查真实占用一律以 `ss -tulnp | grep -E ':443|:<PORT>|xray'` 为准，且别忘了在 1Panel/云商防火墙同时放行自定义 Reality TCP 端口与 Hy2 UDP 跳跃范围 `20000-40000`。
+
+---
+
+## Pitfall 14：云商强制防火墙拦 UDP 与高防机误杀 Brutal 源 IP
+
+- **现象**：
+  1. 机内 `iptables`/`nftables` 全 `ACCEPT`、Xray 监听 `UDP *:443` 正常，但所有客户端连 Hy2 全部 `Timeout`（而非证书 `Error`），跨国发 UDP 测试包时 VPS 内核 `/proc/net/snmp` `Udp: InDatagrams` 纹丝不动（收到 `0` 个包）；
+  2. 云商防火墙放行 `UDP 443` 与 `UDP 20000-40000` 后刚跑两轮高并发 Hysteria2 Brutal 测速，几分钟内整台 VPS 对当前家宽 IP 全协议（`TCP 22` / `443` / `UDP` / `ICMP`）彻底超时，但从海外跳板机连 VPS 依然正常且 VPS 反 ping 国内其他电信网关 `0%` 丢包。
+- **根因**：
+  1. 部分云商（尤其带强制安全组/高防的 PA/BGP 机型）默认白名单只放行 `TCP 22/80/443`，完全丢弃入站 UDP；
+  2. 带上游 Anti-DDoS 清洗的高防机房在看到单个海外源 IP 短时间内向 UDP 高位端口突发射包（Brutal 测速几秒数万 UDP 包）时，极易误判为 UDP Flood 攻击，自动把该源 IP 拉入临时清洗黑洞（15–60 分钟）。
+- **根治与预防**：
+  - 出现 Hy2 `Timeout` 且机内防火墙无拦截时，第一时间核查云商控制台安全组是否放行 `UDP 443` 与 `UDP 20000-40000`，并用 `/proc/net/snmp` 对比发包前后 `InDatagrams` 是否递增；
+  - 出现“测速后整机对家宽失联”时，用**手机关 Wi-Fi 切 4G/5G** 10 秒立判：4G/5G 秒通即为高防临时拉黑家宽源 IP（等解封或光猫重拨换 IP）；在这类带清洗且 TCP 回程本就低丢包的高防机上，主力优先用 **VLESS+Reality（TCP）**，Hy2 客户端 `down` 调温和（`80–100 Mbps`）避免连续狂跑多线程 Brutal 测速。

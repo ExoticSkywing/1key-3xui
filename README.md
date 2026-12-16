@@ -108,10 +108,10 @@ git clone git@github.com:ExoticSkywing/1key-3xui.git && cd 1key-3xui && bash 1ke
 | `scripts/01-sys-tune.sh` | 核心模块（VPS） | 注释 `/etc/sysctl.conf` 冲突项、按内存自适应调优 BBR+`fq`+UDP 缓冲、自动补建 Swap | `--dry-run`, `--skip-swap` |
 | `scripts/02-nftables-setup.sh` | 核心模块（VPS） | 配置双栈 UDP 端口跳跃（`hy2-porthop`）及按需开关面板白名单（`xui-guard`） | `--panel-port <PORT>`, `--allow-ip <IP>`, `--hop-range <START-END>`, `--hy2-port <PORT>`, `--remove-panel-guard`, `--dry-run` |
 | `scripts/03-install-3xui-xray.sh` | 核心模块（VPS） | 安装 3x-ui、配置 `127.0.0.1` 或 `0.0.0.0` 监听、锁定 Xray 版本（默认 `v26.6.27`）并打印隧道提示 | `--xray-version <VER\|keep>`, `--listen-localhost`, `--listen-all`, `--skip-xui-install`, `--dry-run` |
-| `scripts/04-provision-dual-nodes.sh` | 核心模块（VPS） | 自动探测最低 RTT Reality SNI、签发 ACME/自签证书、幂等写入双协议 443 入站、`xray -test` 校验、生成链接与摘要 | `--host`, `--remark-prefix`, `--reality-sni <SNI\|auto>`, `--hy2-cert-mode <acme\|selfsigned>`, `--hy2-domain`, `--hy2-sni`, `--hy2-obfs <none\|salamander>`, `--reject-unknown-sni`, `--hop-range`, `--brutal-up`, `--brutal-down`, `--client-up`, `--client-down`, `--show-links`, `--summary-file <PATH\|none>`, `--dry-run` |
-| `scripts/05-verify-vps.sh` | 核心模块（VPS） | 只读全面体检：内核/qdisc/nftables/面板监听安全/Reality SNI/Hy2 特性/443 端口/summary 权限与本机带宽 | `--panel-port <PORT>`, `--skip-speedtest` |
+| `scripts/04-provision-dual-nodes.sh` | 核心模块（VPS） | 自动探测最低 RTT Reality SNI、签发 ACME/自签证书、幂等写入双协议入站（支持自定义 `--reality-port` / `--hy2-port` 与 3x-ui v3.12 `clients`/`client_inbounds` 同步）、`xray -test` 校验、生成链接与摘要 | `--host`, `--remark-prefix`, `--reality-port`, `--hy2-port`, `--reality-sni <SNI\|auto>`, `--hy2-cert-mode <acme\|selfsigned>`, `--hy2-domain`, `--hy2-sni`, `--hy2-obfs <none\|salamander>`, `--reject-unknown-sni`, `--hop-range`, `--brutal-up`, `--brutal-down`, `--client-up`, `--client-down`, `--show-links`, `--summary-file <PATH\|none>`, `--dry-run` |
+| `scripts/05-verify-vps.sh` | 核心模块（VPS） | 只读全面体检：内核/qdisc/nftables/面板监听安全/Reality SNI/Hy2 特性与活跃客户端/自动识别实际端口并核验属主为 `xray`/summary 权限与本机带宽 | `--panel-port <PORT>`, `--skip-speedtest` |
 | [PLAYBOOK.md](./PLAYBOOK.md) | 文档 | `1key.sh` 向导深度解析、模块化 CLI 参考与 3x-ui Web UI 核对清单 | — |
-| [PITFALLS.md](./PITFALLS.md) | 文档 | 11 大实战踩坑复盘（现象 → 根因 → 实测证据 → 根治方案） | — |
+| [PITFALLS.md](./PITFALLS.md) | 文档 | 14 大实战踩坑复盘（含 1Panel 443 共存、3x-ui v3.12 关系表、云商高防 UDP 封禁等） | — |
 | `local/*` | **可选本地工具** | 非部署必需！仅在需要本机绕 TUN 测速、手工修补链接或批量 Windows SSH 初始化时选用 | 见下方「可选本地辅助工具」 |
 
 ---
@@ -138,4 +138,4 @@ git clone git@github.com:ExoticSkywing/1key-3xui.git && cd 1key-3xui && bash 1ke
 ## 延伸阅读
 
 - **完整操作指南（向导每一步原理解析 + 模块化 CLI 速查 + 3x-ui Web UI 核对清单）**：[PLAYBOOK.md](./PLAYBOOK.md)
-- **11 大实战踩坑速查（502、Xray 锁版、电信 UDP-443 归零、Brutal 调参、TUN 劫持、过度设计避坑等）**：[PITFALLS.md](./PITFALLS.md)
+- **14 大实战踩坑速查（502、Xray 锁版、3x-ui v3.12 关系表、1Panel 443 冲突、云商高防封 UDP、电信 UDP-443 归零、Brutal 调参、TUN 劫持等）**：[PITFALLS.md](./PITFALLS.md)

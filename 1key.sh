@@ -289,6 +289,7 @@ is_valid_positive_int() {
 
 is_valid_hop_range() {
     local val="$1"
+    local target_port="${2:-443}"
     if [[ ! "$val" =~ ^([0-9]+)-([0-9]+)$ ]]; then
         return 1
     fi
@@ -297,10 +298,45 @@ is_valid_hop_range() {
     if (( start_p < 1 || end_p > 65535 || start_p >= end_p )); then
         return 1
     fi
-    if (( start_p <= 443 && end_p >= 443 )); then
+    if (( start_p <= target_port && end_p >= target_port )); then
         return 1
     fi
     return 0
+}
+
+detect_port_conflict() {
+    # Print occupying process name if <tcp|udp> <port> is bound by a non-xray process; empty if free or xray.
+    local proto="$1"
+    local port="$2"
+    command -v ss >/dev/null 2>&1 || return 0
+    local ss_flag="-tlnp"
+    [[ "$proto" == "udp" ]] && ss_flag="-ulnp"
+    local lines=""
+    lines="$(ss -H "$ss_flag" "sport = :${port}" 2>/dev/null || true)"
+    [[ -n "$lines" ]] || return 0
+    if grep -qi 'xray' <<<"$lines"; then
+        return 0
+    fi
+    local proc=""
+    proc="$(grep -oE 'users:\(\("[^"]+"' <<<"$lines" | head -n 1 | sed -E 's/^users:\(\("//; s/"$//' || true)"
+    if [[ -n "$proc" ]]; then
+        printf '%s' "$proc"
+    else
+        printf 'other-process'
+    fi
+}
+
+pick_free_port() {
+    local proto="$1"
+    shift
+    local p
+    for p in "$@"; do
+        if [[ -z "$(detect_port_conflict "$proto" "$p")" ]]; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done
+    printf '%s' "$1"
 }
 
 normalize_domain_input() {
@@ -772,6 +808,8 @@ detect_existing_node_params() {
     # Sets EXISTING_* globals by inspecting live /etc/x-ui/x-ui.db (read-only)
     EXISTING_FOUND=0
     EXISTING_PREFIX=""
+    EXISTING_REALITY_PORT="443"
+    EXISTING_HY2_PORT="443"
     EXISTING_REALITY_SNI=""
     EXISTING_HY2_CERT_MODE=""
     EXISTING_HY2_SNI=""
@@ -821,10 +859,10 @@ try:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     v_row = conn.execute(
-        "SELECT remark, stream_settings FROM inbounds WHERE tag = 'in-443-tcp' OR (port = 443 AND protocol = 'vless') ORDER BY CASE WHEN tag = 'in-443-tcp' THEN 0 ELSE 1 END, id LIMIT 1"
+        "SELECT port, remark, stream_settings FROM inbounds WHERE protocol = 'vless' ORDER BY CASE WHEN tag = 'in-443-tcp' THEN 0 WHEN port = 443 THEN 1 ELSE 2 END, enable DESC, id LIMIT 1"
     ).fetchone()
     h_row = conn.execute(
-        "SELECT remark, stream_settings FROM inbounds WHERE tag = 'in-443-udp' OR (port = 443 AND protocol = 'hysteria') ORDER BY CASE WHEN tag = 'in-443-udp' THEN 0 ELSE 1 END, id LIMIT 1"
+        "SELECT port, remark, stream_settings FROM inbounds WHERE protocol = 'hysteria' ORDER BY CASE WHEN tag = 'in-443-udp' THEN 0 WHEN port = 443 THEN 1 ELSE 2 END, enable DESC, id LIMIT 1"
     ).fetchone()
     conn.close()
 except Exception:
@@ -841,6 +879,11 @@ elif h_row and h_row["remark"]:
     prefix = re.sub(r"-(hy2|hysteria2?)$", "", h_row["remark"], flags=re.I)
 if prefix:
     print(f"PREFIX={prefix}")
+
+if v_row and v_row["port"]:
+    print(f"REALITY_PORT={int(v_row['port'])}")
+if h_row and h_row["port"]:
+    print(f"HY2_PORT={int(h_row['port'])}")
 
 if v_row and v_row["stream_settings"]:
     try:
@@ -893,6 +936,8 @@ PY
         case "$line" in
             FOUND=1)         EXISTING_FOUND=1 ;;
             PREFIX=*)        EXISTING_PREFIX="${line#PREFIX=}" ;;
+            REALITY_PORT=*)  EXISTING_REALITY_PORT="${line#REALITY_PORT=}" ;;
+            HY2_PORT=*)      EXISTING_HY2_PORT="${line#HY2_PORT=}" ;;
             REALITY_SNI=*)   EXISTING_REALITY_SNI="${line#REALITY_SNI=}" ;;
             HY2_CERT_MODE=*) EXISTING_HY2_CERT_MODE="${line#HY2_CERT_MODE=}" ;;
             HY2_SNI=*)       EXISTING_HY2_SNI="${line#HY2_SNI=}" ;;
@@ -1174,11 +1219,70 @@ action_full_deploy() {
         done
     fi
 
+    # Auto-detect port 443 conflicts (e.g. 1Panel OpenResty/Nginx web servers)
+    local reality_port="443"
+    local hy2_port="443"
+    local tcp443_owner="" udp443_owner=""
+    tcp443_owner="$(detect_port_conflict tcp 443)"
+    udp443_owner="$(detect_port_conflict udp 443)"
+
+    if [[ -n "$tcp443_owner" ]]; then
+        local def_rport
+        def_rport="$(pick_free_port tcp 8443 2443 4443 9443 10443)"
+        log_warn "检测到 TCP :443 已被 '${tcp443_owner}' 占用（如 1Panel/Nginx/Caddy 建站服务）。"
+        log_info "为避免与现有网站冲突，Reality 将改用独立端口（默认建议 ${def_rport}）。"
+        if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+            reality_port="$def_rport"
+        else
+            while true; do
+                local raw_rp="" owner_rp=""
+                tty_read "请输入 Reality (TCP) 监听端口 [默认: ${def_rport}]: " raw_rp "$def_rport"
+                if ! is_valid_port "$raw_rp"; then
+                    log_warn "端口无效，请输入 1-65535 的整数。"
+                    continue
+                fi
+                owner_rp="$(detect_port_conflict tcp "$raw_rp")"
+                if [[ -n "$owner_rp" ]]; then
+                    log_warn "TCP :${raw_rp} 已被 '${owner_rp}' 占用，请换一个空闲端口。"
+                    continue
+                fi
+                reality_port="$raw_rp"
+                break
+            done
+        fi
+    fi
+
+    if [[ -n "$udp443_owner" ]]; then
+        local def_hport
+        def_hport="$(pick_free_port udp 8443 2443 4443 9443 10443)"
+        log_warn "检测到 UDP :443 已被 '${udp443_owner}' 占用（如 OpenResty/Caddy HTTP/3 QUIC）。"
+        log_info "为避免冲突，Hysteria2 主端口将改用独立端口（默认建议 ${def_hport}，端口跳跃将自动转发到该端口）。"
+        if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+            hy2_port="$def_hport"
+        else
+            while true; do
+                local raw_hp="" owner_hp=""
+                tty_read "请输入 Hysteria2 (UDP) 监听端口 [默认: ${def_hport}]: " raw_hp "$def_hport"
+                if ! is_valid_port "$raw_hp"; then
+                    log_warn "端口无效，请输入 1-65535 的整数。"
+                    continue
+                fi
+                owner_hp="$(detect_port_conflict udp "$raw_hp")"
+                if [[ -n "$owner_hp" ]]; then
+                    log_warn "UDP :${raw_hp} 已被 '${owner_hp}' 占用，请换一个空闲端口。"
+                    continue
+                fi
+                hy2_port="$raw_hp"
+                break
+            done
+        fi
+    fi
+
     # Prompt 4: Reality SNI
     local sni_choice="1"
     local reality_sni="auto"
     if [[ "$NON_INTERACTIVE" -eq 0 ]]; then
-        printf '\n%b[4/6] 选择 Reality 伪装 SNI（TCP:443）：%b\n' "$C_BOLD" "$C_RESET"
+        printf '\n%b[4/6] 选择 Reality 伪装 SNI（TCP:%s）：%b\n' "$C_BOLD" "$reality_port" "$C_RESET"
         printf '  1) [推荐 · 隐蔽性最高] 自动测速优选当前机房最低延迟 TLS 1.3 + H2 大站（--reality-sni auto）\n'
         printf '  2) 手动指定 SNI（如 www.icloud.com / www.microsoft.com）\n'
         while true; do
@@ -1213,7 +1317,7 @@ action_full_deploy() {
     local hy2_sni="$DEFAULT_SELF_SNI"
     local reject_unknown_sni=0
     if [[ "$NON_INTERACTIVE" -eq 0 ]]; then
-        printf '\n%b[5/6] 选择 Hysteria2 证书模式（UDP:443）：%b\n' "$C_BOLD" "$C_RESET"
+        printf '\n%b[5/6] 选择 Hysteria2 证书模式（UDP:%s）：%b\n' "$C_BOLD" "$hy2_port" "$C_RESET"
         printf '  1) 极速自签证书（零域名即开即用，默认伪装 %s；客户端/subhub 需带 insecure=1）\n' "$DEFAULT_SELF_SNI"
         printf '  2) [隐蔽性最高 · 免 insecure=1] 自有子域名 Let'\''s Encrypt 自动续期证书（需提前把子域名 A 记录指向本机 IP 且 80 端口空闲；默认同时开启 --reject-unknown-sni）\n'
         while true; do
@@ -1257,12 +1361,12 @@ action_full_deploy() {
         if [[ "${custom_opt,,}" == "c" ]]; then
             while true; do
                 local v=""
-                tty_read "  UDP 端口跳跃范围（格式 START-END，不可包含 443）[默认: ${hop_range}]: " v "$hop_range"
-                if is_valid_hop_range "$v"; then
+                tty_read "  UDP 端口跳跃范围（格式 START-END，不可包含 ${hy2_port}）[默认: ${hop_range}]: " v "$hop_range"
+                if is_valid_hop_range "$v" "$hy2_port"; then
                     hop_range="$v"
                     break
                 fi
-                log_warn "端口跳跃范围无效（需满足 1 <= START < END <= 65535 且不含 443）。"
+                log_warn "端口跳跃范围无效（需满足 1 <= START < END <= 65535 且不含 ${hy2_port}）。"
             done
 
             local obfs_ans=""
@@ -1352,7 +1456,7 @@ action_full_deploy() {
     printf '\n%b====================== 部署配置确认摘要 ======================%b\n' "$C_BOLD" "$C_RESET"
     printf '  1) 面板访问   : %s\n' "$panel_desc"
     printf '  2) Xray 版本  : %s\n' "$xray_desc"
-    printf '  3) 节点与 SNI : 前缀=%s | Host=%s | Reality=%s\n' "$remark_prefix" "$node_host" "$sni_desc"
+    printf '  3) 节点与端口 : 前缀=%s | Host=%s | Reality=TCP:%s (%s) | Hy2=UDP:%s\n' "$remark_prefix" "$node_host" "$reality_port" "$sni_desc" "$hy2_port"
     printf '  4) Hy2 证书   : %s\n' "$cert_desc"
     printf '  5) Hy2 调优   : 跳跃=%s | Brutal=%s/%s (客户端 %s/%s) Mbps | 混淆=%s\n' \
         "$hop_range" "$brutal_up" "$brutal_down" "$client_up" "$client_down" "$hy2_obfs"
@@ -1393,7 +1497,7 @@ action_full_deploy() {
     # --- Step 3/5: nftables Port Hopping & Panel Guard ---
     log_step "[3/5] 配置 nftables 双栈端口跳跃与面板访问策略"
     detect_panel_info
-    local step3_args=(--hop-range "$hop_range")
+    local step3_args=(--hop-range "$hop_range" --hy2-port "$hy2_port")
     local detected_panel_port="$PANEL_PORT"
     if [[ "$panel_mode" == "2" ]]; then
         resolve_panel_port_for_guard
@@ -1419,6 +1523,8 @@ action_full_deploy() {
     local step4_args=(
         --host "$node_host"
         --remark-prefix "$remark_prefix"
+        --reality-port "$reality_port"
+        --hy2-port "$hy2_port"
         --reality-sni "$reality_sni"
         --hy2-cert-mode "$hy2_cert_mode"
         --hy2-sni "$hy2_sni"
@@ -1597,6 +1703,8 @@ action_switch_hy2_cert() {
     fi
 
     local prefix="${EXISTING_PREFIX:-$(default_remark_prefix)}"
+    local reality_port="${EXISTING_REALITY_PORT:-443}"
+    local hy2_port="${EXISTING_HY2_PORT:-443}"
     local reality_sni="${EXISTING_REALITY_SNI:-auto}"
     local hop_range="${EXISTING_HOP_RANGE:-$DEFAULT_HOP_RANGE}"
     local hy2_obfs="${EXISTING_HY2_OBFS:-none}"
@@ -1606,6 +1714,8 @@ action_switch_hy2_cert() {
     local args=(
         --host "$node_host"
         --remark-prefix "$prefix"
+        --reality-port "$reality_port"
+        --hy2-port "$hy2_port"
         --reality-sni "$reality_sni"
         --hy2-cert-mode "$hy2_cert_mode"
         --hy2-sni "$hy2_sni"
@@ -1729,8 +1839,9 @@ action_adjust_panel_access() {
         fi
     fi
 
+    detect_existing_node_params
     local step_xui_args=(--skip-xui-install --xray-version keep)
-    local step_nft_args=(--hop-range "$cur_hop")
+    local step_nft_args=(--hop-range "$cur_hop" --hy2-port "${EXISTING_HY2_PORT:-443}")
 
     case "$choice" in
         1)

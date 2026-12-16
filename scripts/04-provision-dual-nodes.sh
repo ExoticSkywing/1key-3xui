@@ -11,6 +11,8 @@ DRY_RUN=0
 SHOW_LINKS=0
 HOST=""
 REMARK_PREFIX="vps"
+REALITY_PORT="443"
+HY2_PORT="443"
 REALITY_SNI="www.icloud.com"
 HY2_CERT_MODE="selfsigned"
 HY2_DOMAIN=""
@@ -75,6 +77,8 @@ Required (provisioning mode):
 
 Options:
   --remark-prefix <PREFIX>       Inbound remark prefix (default: vps)
+  --reality-port <PORT>          TCP listen port for VLESS+Reality (default: 443; e.g. 8443/2443 if 443 is used by Nginx/OpenResty)
+  --hy2-port <PORT>              UDP listen port for Hysteria2 (default: 443)
   --reality-sni <SNI|auto>       Reality target/SNI domain, or 'auto' to probe curated high-reputation
                                  targets and auto-pick the lowest-RTT TLS 1.3 + ALPN h2 host (default: www.icloud.com)
   --hy2-cert-mode <acme|selfsigned>
@@ -116,6 +120,16 @@ parse_args() {
             --remark-prefix)
                 require_value "$@"
                 REMARK_PREFIX="$2"
+                shift 2
+                ;;
+            --reality-port)
+                require_value "$@"
+                REALITY_PORT="$2"
+                shift 2
+                ;;
+            --hy2-port)
+                require_value "$@"
+                HY2_PORT="$2"
                 shift 2
                 ;;
             --reality-sni)
@@ -247,6 +261,15 @@ validate_inputs() {
         fi
     fi
 
+    if [[ ! "$REALITY_PORT" =~ ^[0-9]+$ ]] || (( REALITY_PORT < 1 || REALITY_PORT > 65535 )); then
+        log_err "Invalid --reality-port: '${REALITY_PORT}' (must be 1..65535)."
+        exit 1
+    fi
+    if [[ ! "$HY2_PORT" =~ ^[0-9]+$ ]] || (( HY2_PORT < 1 || HY2_PORT > 65535 )); then
+        log_err "Invalid --hy2-port: '${HY2_PORT}' (must be 1..65535)."
+        exit 1
+    fi
+
     if [[ ! "$HOP_RANGE" =~ ^([0-9]+)-([0-9]+)$ ]]; then
         log_err "Invalid --hop-range: '${HOP_RANGE}' (expected START-END, e.g. 20000-40000)."
         exit 1
@@ -255,6 +278,10 @@ validate_inputs() {
     local hop_end="${BASH_REMATCH[2]}"
     if (( hop_start < 1 || hop_end > 65535 || hop_start >= hop_end )); then
         log_err "Invalid --hop-range: '${HOP_RANGE}' (require 1 <= START < END <= 65535)."
+        exit 1
+    fi
+    if (( hop_start <= HY2_PORT && hop_end >= HY2_PORT )); then
+        log_err "Invalid --hop-range: '${HOP_RANGE}' must not overlap --hy2-port (${HY2_PORT})."
         exit 1
     fi
 
@@ -1087,6 +1114,8 @@ provision_and_validate_db() {
         "$XRAY_BIN" \
         "$HOST" \
         "$REMARK_PREFIX" \
+        "$REALITY_PORT" \
+        "$HY2_PORT" \
         "$REALITY_SNI" \
         "$HY2_CERT_MODE" \
         "$HY2_SNI" \
@@ -1122,6 +1151,8 @@ import uuid
     xray_bin,
     host,
     remark_prefix,
+    reality_port_s,
+    hy2_port_s,
     reality_sni,
     hy2_cert_mode,
     hy2_sni,
@@ -1137,10 +1168,14 @@ import uuid
     db_backup,
     summary_file,
     result_json_file,
-) = sys.argv[1:22]
+) = sys.argv[1:24]
 
 dry_run = dry_run_s == "1"
 reject_unknown_sni = reject_unknown_sni_s == "1"
+reality_port = int(reality_port_s)
+hy2_port = int(hy2_port_s)
+vless_tag = f"in-{reality_port}-tcp"
+hy2_tag = f"in-{hy2_port}-udp"
 now_ms = int(time.time() * 1000)
 
 ALNUM = string.ascii_letters + string.digits
@@ -1361,7 +1396,8 @@ def build_vless_payload(existing_row):
 
     meta = {
         "remark": f"{remark_prefix}-reality",
-        "tag": "in-443-tcp",
+        "tag": vless_tag,
+        "port": reality_port,
         "uuid": client_uuid,
         "email": email,
         "public_key": pub_key,
@@ -1506,7 +1542,8 @@ def build_hy2_payload(existing_row):
 
     meta = {
         "remark": f"{remark_prefix}-hy2",
-        "tag": "in-443-udp",
+        "tag": hy2_tag,
+        "port": hy2_port,
         "auth": auth_pass,
         "email": email,
         "sni": hy2_sni,
@@ -1537,7 +1574,7 @@ def row_to_xray_inbound(listen, port, protocol, settings, stream_settings, tag, 
     }
 
 
-def upsert_inbound(conn, existing_row, user_id, sub_sort_index, protocol, tag, remark, settings, stream_settings, sniffing):
+def upsert_inbound(conn, existing_row, user_id, sub_sort_index, port, protocol, tag, remark, settings, stream_settings, sniffing):
     cols_info = conn.execute("PRAGMA table_info(inbounds)").fetchall()
     valid_cols = {c[1] for c in cols_info}
 
@@ -1557,7 +1594,7 @@ def upsert_inbound(conn, existing_row, user_id, sub_sort_index, protocol, tag, r
         "last_traffic_reset_time": existing_row["last_traffic_reset_time"] if (existing_row and "last_traffic_reset_time" in existing_row.keys()) else 0,
         "preserve_client_traffic": existing_row["preserve_client_traffic"] if (existing_row and "preserve_client_traffic" in existing_row.keys()) else 0,
         "listen": "",
-        "port": 443,
+        "port": int(port),
         "protocol": protocol,
         "settings": json.dumps(settings, indent=2, ensure_ascii=False),
         "stream_settings": json.dumps(stream_settings, indent=2, ensure_ascii=False),
@@ -1789,7 +1826,7 @@ def build_outputs(vless_meta, hy2_meta, vless_action, hy2_action, panel_info):
         quote_via=urllib.parse.quote,
     )
     vless_remark_enc = urllib.parse.quote(vless_meta["remark"], safe="")
-    vless_uri = f"vless://{vless_meta['uuid']}@{uri_host}:443?{vless_params}#{vless_remark_enc}"
+    vless_uri = f"vless://{vless_meta['uuid']}@{uri_host}:{vless_meta['port']}?{vless_params}#{vless_remark_enc}"
 
     # 2. subhub-ready Hysteria2 URI (mport + upmbps + downmbps + optional obfs + optional insecure=1)
     hy2_q = [
@@ -1807,7 +1844,7 @@ def build_outputs(vless_meta, hy2_meta, vless_action, hy2_action, panel_info):
     hy2_params = urllib.parse.urlencode(hy2_q, quote_via=urllib.parse.quote)
     hy2_remark_enc = urllib.parse.quote(hy2_meta["remark"], safe="")
     hy2_auth_enc = urllib.parse.quote(hy2_meta["auth"], safe="")
-    hy2_uri = f"hysteria2://{hy2_auth_enc}@{uri_host}:443/?{hy2_params}#{hy2_remark_enc}"
+    hy2_uri = f"hysteria2://{hy2_auth_enc}@{uri_host}:{hy2_meta['port']}/?{hy2_params}#{hy2_remark_enc}"
 
     # 3. Clash Verge / Mihomo YAML block (JSON-quoted scalars for IPv6 & special-char safety)
     skip_verify_str = "true" if hy2_meta["insecure"] else "false"
@@ -1824,7 +1861,7 @@ def build_outputs(vless_meta, hy2_meta, vless_action, hy2_action, panel_info):
   - name: {yq(vless_meta['remark'])}
     type: vless
     server: {yq(host)}
-    port: 443
+    port: {vless_meta['port']}
     uuid: {yq(vless_meta['uuid'])}
     network: tcp
     tls: true
@@ -1839,7 +1876,7 @@ def build_outputs(vless_meta, hy2_meta, vless_action, hy2_action, panel_info):
   - name: {yq(hy2_meta['remark'])}
     type: hysteria2
     server: {yq(host)}
-    port: 443
+    port: {hy2_meta['port']}
     ports: {yq(hy2_meta['hop_range'])}
     hop-interval: 30
     password: {yq(hy2_meta['auth'])}
@@ -1863,7 +1900,7 @@ def build_outputs(vless_meta, hy2_meta, vless_action, hy2_action, panel_info):
                 "tag": vless_meta["tag"],
                 "remark": vless_meta["remark"],
                 "protocol": "vless",
-                "port": 443,
+                "port": vless_meta["port"],
                 "transport": "tcp",
                 "flow": vless_meta["flow"],
                 "uuid": vless_meta["uuid"],
@@ -1879,7 +1916,7 @@ def build_outputs(vless_meta, hy2_meta, vless_action, hy2_action, panel_info):
                 "tag": hy2_meta["tag"],
                 "remark": hy2_meta["remark"],
                 "protocol": "hysteria",
-                "port": 443,
+                "port": hy2_meta["port"],
                 "transport": "udp",
                 "auth": hy2_meta["auth"],
                 "cert_mode": hy2_meta["cert_mode"],
@@ -1912,10 +1949,12 @@ if dry_run:
             conn.row_factory = sqlite3.Row
             panel_info = read_panel_info(conn, env_path)
             existing_vless = conn.execute(
-                "SELECT * FROM inbounds WHERE tag = 'in-443-tcp' OR (port = 443 AND protocol = 'vless') ORDER BY CASE WHEN tag = 'in-443-tcp' THEN 0 ELSE 1 END, id LIMIT 1"
+                "SELECT * FROM inbounds WHERE protocol = 'vless' ORDER BY CASE WHEN tag = ? THEN 0 WHEN port = ? THEN 1 WHEN tag = 'in-443-tcp' THEN 2 ELSE 3 END, id LIMIT 1",
+                (vless_tag, reality_port),
             ).fetchone()
             existing_hy2 = conn.execute(
-                "SELECT * FROM inbounds WHERE tag = 'in-443-udp' OR (port = 443 AND protocol = 'hysteria') ORDER BY CASE WHEN tag = 'in-443-udp' THEN 0 ELSE 1 END, id LIMIT 1"
+                "SELECT * FROM inbounds WHERE protocol = 'hysteria' ORDER BY CASE WHEN tag = ? THEN 0 WHEN port = ? THEN 1 WHEN tag = 'in-443-udp' THEN 2 ELSE 3 END, id LIMIT 1",
+                (hy2_tag, hy2_port),
             ).fetchone()
             conn.close()
         except Exception as e:
@@ -1927,15 +1966,15 @@ if dry_run:
     v_action = "would-update" if existing_vless else "would-insert"
     h_action = "would-update" if existing_hy2 else "would-insert"
 
-    print(f"[DRY ] Inbound A (TCP:443 VLESS+Reality): {v_action} (tag={v_meta['tag']}, remark={v_meta['remark']}, sni={v_meta['sni']})")
-    print(f"[DRY ] Inbound B (UDP:443 Hysteria2+Brutal): {h_action} (tag={h_meta['tag']}, remark={h_meta['remark']}, obfs={h_meta['obfs']}, rejectUnknownSni={h_meta['reject_unknown_sni']})")
+    print(f"[DRY ] Inbound A (TCP:{reality_port} VLESS+Reality): {v_action} (tag={v_meta['tag']}, remark={v_meta['remark']}, sni={v_meta['sni']})")
+    print(f"[DRY ] Inbound B (UDP:{hy2_port} Hysteria2+Brutal): {h_action} (tag={h_meta['tag']}, remark={h_meta['remark']}, obfs={h_meta['obfs']}, rejectUnknownSni={h_meta['reject_unknown_sni']})")
 
     if xray_bin and os.path.isfile(hy2_cert) and os.path.isfile(hy2_key):
         rc, out = run_xray_config_test(
             xray_bin,
             [
-                row_to_xray_inbound("", 443, "vless", v_set, v_str, v_meta["tag"], v_snf),
-                row_to_xray_inbound("", 443, "hysteria", h_set, h_str, h_meta["tag"], h_snf),
+                row_to_xray_inbound("", reality_port, "vless", v_set, v_str, v_meta["tag"], v_snf),
+                row_to_xray_inbound("", hy2_port, "hysteria", h_set, h_str, h_meta["tag"], h_snf),
             ],
         )
         if rc == 0:
@@ -1963,10 +2002,12 @@ try:
     user_id = user_row["id"] if user_row else 1
 
     existing_vless = conn.execute(
-        "SELECT * FROM inbounds WHERE tag = 'in-443-tcp' OR (port = 443 AND protocol = 'vless') ORDER BY CASE WHEN tag = 'in-443-tcp' THEN 0 ELSE 1 END, id LIMIT 1"
+        "SELECT * FROM inbounds WHERE protocol = 'vless' ORDER BY CASE WHEN tag = ? THEN 0 WHEN port = ? THEN 1 WHEN tag = 'in-443-tcp' THEN 2 ELSE 3 END, id LIMIT 1",
+        (vless_tag, reality_port),
     ).fetchone()
     existing_hy2 = conn.execute(
-        "SELECT * FROM inbounds WHERE tag = 'in-443-udp' OR (port = 443 AND protocol = 'hysteria') ORDER BY CASE WHEN tag = 'in-443-udp' THEN 0 ELSE 1 END, id LIMIT 1"
+        "SELECT * FROM inbounds WHERE protocol = 'hysteria' ORDER BY CASE WHEN tag = ? THEN 0 WHEN port = ? THEN 1 WHEN tag = 'in-443-udp' THEN 2 ELSE 3 END, id LIMIT 1",
+        (hy2_tag, hy2_port),
     ).fetchone()
 
     v_set, v_str, v_snf, v_meta = build_vless_payload(existing_vless)
@@ -1974,18 +2015,18 @@ try:
 
     with conn:
         v_id, v_action = upsert_inbound(
-            conn, existing_vless, user_id, 1, "vless", "in-443-tcp", v_meta["remark"], v_set, v_str, v_snf
+            conn, existing_vless, user_id, 1, reality_port, "vless", vless_tag, v_meta["remark"], v_set, v_str, v_snf
         )
         upsert_client_traffic(conn, v_id, v_meta["email"])
         upsert_v3_client_records(conn, v_id, v_set["clients"][0], flow_override="xtls-rprx-vision")
 
         h_id, h_action = upsert_inbound(
-            conn, existing_hy2, user_id, 2, "hysteria", "in-443-udp", h_meta["remark"], h_set, h_str, h_snf
+            conn, existing_hy2, user_id, 2, hy2_port, "hysteria", hy2_tag, h_meta["remark"], h_set, h_str, h_snf
         )
         upsert_client_traffic(conn, h_id, h_meta["email"])
         upsert_v3_client_records(conn, h_id, h_set["clients"][0], flow_override="")
 
-    print(f"[ OK ] SQLite inbounds provisioned: in-443-tcp ({v_action}, id={v_id}), in-443-udp ({h_action}, id={h_id})")
+    print(f"[ OK ] SQLite inbounds provisioned: {vless_tag} (TCP:{reality_port}, {v_action}, id={v_id}), {hy2_tag} (UDP:{hy2_port}, {h_action}, id={h_id})")
 
     # Read back all enabled inbounds directly from DB and validate with xray run -test
     all_inbounds = []
@@ -2049,16 +2090,17 @@ PY
             exit 1
         fi
 
-        if ! python3 - "$XUI_CONFIG_JSON" <<'PY'
+        if ! python3 - "$XUI_CONFIG_JSON" "$REALITY_PORT" "$HY2_PORT" <<'PY'
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+r_port, h_port = int(sys.argv[2]), int(sys.argv[3])
 ibs = cfg.get("inbounds", [])
-v = next((i for i in ibs if i.get("protocol") == "vless" and int(i.get("port", 0)) == 443), None)
-h = next((i for i in ibs if i.get("protocol") == "hysteria" and int(i.get("port", 0)) == 443), None)
+v = next((i for i in ibs if i.get("protocol") == "vless" and int(i.get("port", 0)) == r_port), None)
+h = next((i for i in ibs if i.get("protocol") == "hysteria" and int(i.get("port", 0)) == h_port), None)
 v_ok = bool(v and any(c.get("flow") == "xtls-rprx-vision" for c in v.get("settings", {}).get("clients", []) if isinstance(c, dict)))
 h_ok = bool(h and any(c.get("auth") for c in h.get("settings", {}).get("clients", []) if isinstance(c, dict)))
 if not (v_ok and h_ok):
-    print(f"Live config.json client check failed: vless_ok={v_ok}, hy2_ok={h_ok}", file=sys.stderr)
+    print(f"Live config.json client check failed: vless(TCP:{r_port})_ok={v_ok}, hy2(UDP:{h_port})_ok={h_ok}", file=sys.stderr)
     sys.exit(1)
 PY
         then
@@ -2138,7 +2180,7 @@ if panel:
 lines.extend(
     [
         "========================================================================",
-        " 1. Ready-to-copy VLESS + Vision + Reality URI (TCP:443)",
+        f" 1. Ready-to-copy VLESS + Vision + Reality URI (TCP:{v_info['port']})",
         "========================================================================",
         v_uri,
         "",
@@ -2171,8 +2213,8 @@ if not dry_run and summary_file and summary_file.lower() != "none":
         f"# 1key-3xui Deployment Summary\n"
         f"# Generated : {ts}\n"
         f"# Host      : {host}\n"
-        f"# Reality   : TCP:443 (SNI={v_info['sni']}, fp={v_info['fingerprint']}, flow={v_info['flow']})\n"
-        f"# Hysteria2 : UDP:443 (cert={h_info['cert_mode']}, SNI={h_info['sni']}, hop={h_info['hop_range']}, "
+        f"# Reality   : TCP:{v_info['port']} (SNI={v_info['sni']}, fp={v_info['fingerprint']}, flow={v_info['flow']})\n"
+        f"# Hysteria2 : UDP:{h_info['port']} (cert={h_info['cert_mode']}, SNI={h_info['sni']}, hop={h_info['hop_range']}, "
         f"brutal={h_info['brutal_up']}/{h_info['brutal_down']}, obfs={h_info['obfs']}, "
         f"rejectUnknownSni={h_info['reject_unknown_sni']})\n\n"
     )
@@ -2210,7 +2252,7 @@ main() {
 
     detect_xray_bin
 
-    log_info "Target host=${HOST}, prefix=${REMARK_PREFIX}, reality-sni=${REALITY_SNI}"
+    log_info "Target host=${HOST}, prefix=${REMARK_PREFIX}, reality=TCP:${REALITY_PORT} (sni=${REALITY_SNI}), hy2=UDP:${HY2_PORT}"
     log_info "Hysteria2: cert-mode=${HY2_CERT_MODE}, sni=${HY2_SNI}, obfs=${HY2_OBFS}, rejectUnknownSni=${REJECT_UNKNOWN_SNI}, hop=${HOP_RANGE}, server-brutal=${BRUTAL_UP}/${BRUTAL_DOWN} mbps, client=${CLIENT_UP}/${CLIENT_DOWN} mbps"
 
     resolve_and_check_reality_sni

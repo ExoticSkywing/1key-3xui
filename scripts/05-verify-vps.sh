@@ -26,6 +26,8 @@ EFFECTIVE_PANEL_PORT=""
 PANEL_IS_LOOPBACK=0
 NFT_PORTHOP_RANGE=""
 NFT_GUARD_ACTIVE_FOR_PORT=0
+DETECTED_REALITY_PORT="443"
+DETECTED_HY2_PORT="443"
 
 BROWSER_UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -457,13 +459,17 @@ def probe_tls13_h2(host, timeout=4.0):
 
 
 inbounds = cfg.get("inbounds", [])
-vless_ib = next((ib for ib in inbounds if ib.get("protocol") == "vless" and int(ib.get("port", 0)) == 443), None)
-hy2_ib = next((ib for ib in inbounds if ib.get("protocol") == "hysteria" and int(ib.get("port", 0)) == 443), None)
+vless_candidates = [ib for ib in inbounds if ib.get("protocol") == "vless"]
+vless_ib = next((ib for ib in vless_candidates if int(ib.get("port", 0)) == 443), vless_candidates[0] if vless_candidates else None)
+hy2_candidates = [ib for ib in inbounds if ib.get("protocol") == "hysteria"]
+hy2_ib = next((ib for ib in hy2_candidates if int(ib.get("port", 0)) == 443), hy2_candidates[0] if hy2_candidates else None)
 
 # Audit VLESS + Reality
 if not vless_ib:
-    print("FAIL|No VLESS inbound on port 443 found in config.json")
+    print("FAIL|No VLESS inbound found in config.json")
 else:
+    v_port = int(vless_ib.get("port", 443) or 443)
+    print(f"PORT_VLESS|{v_port}")
     ss = vless_ib.get("streamSettings", {})
     rs = ss.get("realitySettings", {})
     clients = vless_ib.get("settings", {}).get("clients", [])
@@ -474,11 +480,11 @@ else:
 
     if ss.get("security") == "reality" and "xtls-rprx-vision" in flows:
         print(
-            f"PASS|Reality TCP:443 OK (tag={vless_ib.get('tag')}, target={target}, "
+            f"PASS|Reality TCP:{v_port} OK (tag={vless_ib.get('tag')}, target={target}, "
             f"serverNames={snames}, routeOnly={snf.get('routeOnly', False)}, clients={len(clients)})"
         )
     else:
-        print(f"FAIL|VLESS:443 missing reality security or xtls-rprx-vision flow (security={ss.get('security')}, flows={flows})")
+        print(f"FAIL|VLESS:{v_port} missing reality security or xtls-rprx-vision flow (security={ss.get('security')}, flows={flows})")
 
     if rs.get("minClientVer"):
         print(f"WARN|Reality minClientVer is set to '{rs.get('minClientVer')}' (may reject older Mihomo clients)")
@@ -495,8 +501,10 @@ else:
 
 # Audit Hysteria2 + Brutal + udpHop + Salamander + rejectUnknownSni
 if not hy2_ib:
-    print("FAIL|No Hysteria inbound on port 443 found in config.json")
+    print("FAIL|No Hysteria inbound found in config.json")
 else:
+    h_port = int(hy2_ib.get("port", 443) or 443)
+    print(f"PORT_HY2|{h_port}")
     ver = hy2_ib.get("settings", {}).get("version")
     ss = hy2_ib.get("streamSettings", {})
     tls = ss.get("tlsSettings", {})
@@ -509,18 +517,18 @@ else:
 
     if ver == 2 and ss.get("security") == "tls" and "h3" in alpn and min_ver == "1.3":
         print(
-            f"PASS|Hysteria2 UDP:443 TLS OK (tag={hy2_ib.get('tag')}, sni={tls.get('serverName')}, "
+            f"PASS|Hysteria2 UDP:{h_port} TLS OK (tag={hy2_ib.get('tag')}, sni={tls.get('serverName')}, "
             f"alpn={alpn}, minVersion={min_ver})"
         )
     else:
-        print(f"FAIL|Hysteria2:443 TLS/version check failed (version={ver}, security={ss.get('security')}, alpn={alpn}, minVersion={min_ver})")
+        print(f"FAIL|Hysteria2:{h_port} TLS/version check failed (version={ver}, security={ss.get('security')}, alpn={alpn}, minVersion={min_ver})")
 
     hy2_clients = hy2_ib.get("settings", {}).get("clients", [])
     hy2_auths = [c.get("auth", "") for c in hy2_clients if isinstance(c, dict) and c.get("auth")]
     if hy2_auths:
-        print(f"PASS|Hysteria2 UDP:443 active clients OK (clients={len(hy2_auths)})")
+        print(f"PASS|Hysteria2 UDP:{h_port} active clients OK (clients={len(hy2_auths)})")
     else:
-        print("FAIL|Hysteria2:443 has 0 active clients in config.json (3x-ui clients/client_inbounds sync missing!)")
+        print(f"FAIL|Hysteria2:{h_port} has 0 active clients in config.json (3x-ui clients/client_inbounds sync missing!)")
 
     cert_kind = "unknown"
     if cert_file and key_file and os.path.isfile(cert_file) and os.path.isfile(key_file):
@@ -594,6 +602,8 @@ PY
     while IFS='|' read -r level msg; do
         [[ -z "$level" ]] && continue
         case "$level" in
+            PORT_VLESS) DETECTED_REALITY_PORT="$msg" ;;
+            PORT_HY2)   DETECTED_HY2_PORT="$msg" ;;
             PASS) log_pass "$msg" ;;
             WARN) log_warn "$msg" ;;
             FAIL) log_fail "$msg" ;;
@@ -607,22 +617,38 @@ check_sockets_and_security() {
     if ! command -v ss >/dev/null 2>&1; then
         log_warn "'ss' command not found; skipping socket listener audit."
     else
-        local tcp443 udp443
-        tcp443="$(ss -H -tlnp 'sport = :443' 2>/dev/null || true)"
-        udp443="$(ss -H -ulnp 'sport = :443' 2>/dev/null || true)"
+        local tcp_sock udp_sock
+        tcp_sock="$(ss -H -tlnp "sport = :${DETECTED_REALITY_PORT}" 2>/dev/null || true)"
+        udp_sock="$(ss -H -ulnp "sport = :${DETECTED_HY2_PORT}" 2>/dev/null || true)"
 
-        if [[ -n "$tcp443" ]]; then
-            log_pass "TCP :443 is listening:"
-            printf '%s\n' "$tcp443" | sed 's/^/    /'
+        if [[ -n "$tcp_sock" ]]; then
+            if grep -qi 'xray' <<<"$tcp_sock"; then
+                log_pass "TCP :${DETECTED_REALITY_PORT} is listening (xray):"
+                printf '%s\n' "$tcp_sock" | sed 's/^/    /'
+            elif [[ "$EUID" -ne 0 ]] && ! grep -q 'users:((' <<<"$tcp_sock"; then
+                log_warn "TCP :${DETECTED_REALITY_PORT} is listening (run as root to verify owning process is xray):"
+                printf '%s\n' "$tcp_sock" | sed 's/^/    /'
+            else
+                log_fail "TCP :${DETECTED_REALITY_PORT} is occupied by another process (NOT xray -- port conflict! Use --reality-port <FREE_PORT> e.g. 8443/2443):"
+                printf '%s\n' "$tcp_sock" | sed 's/^/    /'
+            fi
         else
-            log_fail "TCP :443 is NOT listening!"
+            log_fail "TCP :${DETECTED_REALITY_PORT} is NOT listening!"
         fi
 
-        if [[ -n "$udp443" ]]; then
-            log_pass "UDP :443 is listening:"
-            printf '%s\n' "$udp443" | sed 's/^/    /'
+        if [[ -n "$udp_sock" ]]; then
+            if grep -qi 'xray' <<<"$udp_sock"; then
+                log_pass "UDP :${DETECTED_HY2_PORT} is listening (xray):"
+                printf '%s\n' "$udp_sock" | sed 's/^/    /'
+            elif [[ "$EUID" -ne 0 ]] && ! grep -q 'users:((' <<<"$udp_sock"; then
+                log_warn "UDP :${DETECTED_HY2_PORT} is listening (run as root to verify owning process is xray):"
+                printf '%s\n' "$udp_sock" | sed 's/^/    /'
+            else
+                log_fail "UDP :${DETECTED_HY2_PORT} is occupied by another process (NOT xray -- port conflict! Use --hy2-port <FREE_PORT>):"
+                printf '%s\n' "$udp_sock" | sed 's/^/    /'
+            fi
         else
-            log_fail "UDP :443 is NOT listening!"
+            log_fail "UDP :${DETECTED_HY2_PORT} is NOT listening!"
         fi
 
         if [[ -n "$EFFECTIVE_PANEL_PORT" ]]; then
