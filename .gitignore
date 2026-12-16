@@ -1,0 +1,21 @@
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Logs & backups
+*.log
+*.bak
+*.bak-*
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Secrets, certs, databases & deployment summaries
+*-summary.txt
+.env
+*.key
+*.pem
+*.crt
+*.db
