@@ -776,6 +776,8 @@ def read_panel_info(conn, env_file):
         "listen": "",
         "cert_file": "",
         "key_file": "",
+        "username": "",
+        "init_password": "",
     }
     try:
         for k, v in conn.execute(
@@ -792,6 +794,9 @@ def read_panel_info(conn, env_file):
                 info["cert_file"] = val
             elif k == "webKeyFile":
                 info["key_file"] = val
+        u_row = conn.execute("SELECT username FROM users ORDER BY id LIMIT 1").fetchone()
+        if u_row and u_row[0]:
+            info["username"] = str(u_row[0]).strip()
     except Exception:
         pass
 
@@ -809,6 +814,10 @@ def read_panel_info(conn, env_file):
                         info["port"] = v
                     elif k == "XUI_WEB_BASE_PATH" and not info["base_path"]:
                         info["base_path"] = v
+                    elif k == "XUI_USERNAME" and not info["username"]:
+                        info["username"] = v
+                    elif k == "XUI_PASSWORD" and not info["init_password"]:
+                        info["init_password"] = v
         except Exception:
             pass
 
@@ -883,7 +892,13 @@ if listen_val in ("127.0.0.1", "::1", "localhost"):
 else:
     print(f"  Mode       : Listen {listen_val or '0.0.0.0'}:{panel['port']} ({panel['scheme'].upper()})")
     print(f"  Panel URL  : {panel['scheme']}://{uri_host}:{panel['port']}{panel['url_path']}")
-print("  Credentials: cat /etc/x-ui/install-result.env  (重置: /usr/local/x-ui/x-ui setting -username <U> -password <P>)")
+if panel.get("username"):
+    print(f"  Username   : {panel['username']}")
+if panel.get("init_password"):
+    print(f"  Password   : {panel['init_password']}  (初始密码，来自 /etc/x-ui/install-result.env)")
+else:
+    print("  Password   : cat /etc/x-ui/install-result.env")
+print("  Reset Cmd  : /usr/local/x-ui/x-ui setting -username <新用户名> -password <新密码> && systemctl restart x-ui")
 print()
 
 yaml_entries = []
@@ -1180,6 +1195,8 @@ def read_panel_info(conn, env_file):
         "listen": "",
         "cert_file": "",
         "key_file": "",
+        "username": "",
+        "init_password": "",
     }
     if conn is not None:
         try:
@@ -1197,6 +1214,9 @@ def read_panel_info(conn, env_file):
                     info["cert_file"] = val
                 elif k == "webKeyFile":
                     info["key_file"] = val
+            u_row = conn.execute("SELECT username FROM users ORDER BY id LIMIT 1").fetchone()
+            if u_row and u_row[0]:
+                info["username"] = str(u_row[0]).strip()
         except Exception:
             pass
 
@@ -1214,6 +1234,10 @@ def read_panel_info(conn, env_file):
                         info["port"] = v
                     elif k == "XUI_WEB_BASE_PATH" and not info["base_path"]:
                         info["base_path"] = v
+                    elif k == "XUI_USERNAME" and not info["username"]:
+                        info["username"] = v
+                    elif k == "XUI_PASSWORD" and not info["init_password"]:
+                        info["init_password"] = v
         except Exception:
             pass
 
@@ -2102,7 +2126,13 @@ if panel:
         uri_host = f"[{host}]" if (":" in host and not host.startswith("[")) else host
         lines.append(f"  Mode       : Listen {listen_val or '0.0.0.0'}:{p_port} ({p_scheme.upper()})")
         lines.append(f"  Panel URL  : {p_scheme}://{uri_host}:{p_port}{p_path}")
-    lines.append("  Credentials: cat /etc/x-ui/install-result.env  (重置: /usr/local/x-ui/x-ui setting -username <U> -password <P>)")
+    if panel.get("username"):
+        lines.append(f"  Username   : {panel['username']}")
+    if panel.get("init_password"):
+        lines.append(f"  Password   : {panel['init_password']}  (初始密码，来自 /etc/x-ui/install-result.env)")
+    else:
+        lines.append("  Password   : cat /etc/x-ui/install-result.env")
+    lines.append("  Reset Cmd  : /usr/local/x-ui/x-ui setting -username <新用户名> -password <新密码> && systemctl restart x-ui")
     lines.append("")
 
 lines.extend(
